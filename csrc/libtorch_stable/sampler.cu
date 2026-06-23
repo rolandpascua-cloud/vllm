@@ -709,7 +709,19 @@ void top_k_per_row_decode(const torch::stable::Tensor& logits, int64_t next_n,
             static_cast<int>(next_n), seqLensIs2D,
             outLogitsAux.mutable_data_ptr<float>());
 
+    // Wave32 GPUs (RDNA3.5/RDNA4 APUs: gfx1150/1151/1152/1153, RDNA4 discrete:
+    // gfx1200/1201) have a 64KB LDS limit shared across 32 wavefronts (1024
+    // threads).  topKPerRowDecode uses BlockScan/BlockRadixSort which exhausts
+    // the limit at 1024 threads on Wave32.  Use 512 threads instead, matching
+    // kNumThreadsPerBlock used in the multi-block path above.
+    // Wave64 GPUs (gfx942, gfx90a, etc.) use 1024 threads safely.
+    // See https://github.com/vllm-project/vllm/issues/45871
+#if defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
+    defined(__gfx1153__) || defined(__gfx1200__) || defined(__gfx1201__)
+    constexpr int kNumThreadsPerBlockMerge = 512;
+#else
     constexpr int kNumThreadsPerBlockMerge = 1024;
+#endif
     vllm::topKPerRowDecode<kNumThreadsPerBlockMerge, true, false, true>
         <<<numRows, kNumThreadsPerBlockMerge, topK * sizeof(int32_t), stream>>>(
             outLogitsAux.const_data_ptr<float>(), seqLens.const_data_ptr<int>(),
